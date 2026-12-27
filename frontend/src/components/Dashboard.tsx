@@ -46,7 +46,9 @@ function Dashboard() {
     const [sessionStatus, setSessionStatus] = useState<'active' | 'closed'>('active');
     const [notFound, setNotFound] = useState(false);
     const [selectedId, setSelectedId] = useState<string | null>(null);
-    const { sessions } = useSessionList();
+    const { sessions, backendUrl } = useSessionList();
+    // Ending a session: 'confirm' asks first, because it can't be undone.
+    const [ending, setEnding] = useState<'idle' | 'confirm' | 'sending' | 'failed'>('idle');
     // Sidebar collapse is a per-viewer UI preference (wide screens only); storage may be unavailable.
     const [collapsed, setCollapsed] = useState<boolean>(() => {
         try { return localStorage.getItem('ds.sidebarCollapsed') === '1'; } catch { return false; }
@@ -158,6 +160,21 @@ function Dashboard() {
     const current = sessions.find((s) => s.sessionId === sessionId);
     const dead = isClosed || notFound;
 
+    const terminated = isClosed && current?.endedBy === 'operator';
+
+    const terminate = () => {
+        if (!sessionId) return;
+        setEnding('sending');
+        fetch(`${backendUrl}/api/sessions/${encodeURIComponent(sessionId)}/terminate`, { method: 'POST' })
+            .then((res) => {
+                // 409: the attacker left first, which is what we wanted anyway
+                if (!res.ok && res.status !== 409) throw new Error(String(res.status));
+                setSessionStatus('closed');
+                setEnding('idle');
+            })
+            .catch(() => setEnding('failed'));
+    };
+
     const toggleSelect = (id: string) => setSelectedId((cur) => (cur === id ? null : id));
 
     return (
@@ -248,8 +265,8 @@ function Dashboard() {
                 <section className="flex flex-col border-b-2 border-ds-line xl:min-h-0 xl:border-b-0 xl:border-r-2">
                     {/* adversary identity */}
                     <div className="border-b-2 border-ds-line bg-ds-panel px-6 pb-5 pt-5">
-                        <div className="flex items-start justify-between gap-6">
-                            <div className="min-w-0">
+                        <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 sm:flex-nowrap">
+                            <div className="w-full min-w-0 sm:w-auto">
                                 <div className="ds-label mb-2">
                                     {sessionId ? <>Attacker · <span className="text-ds-ink">{sessionId}</span></> : 'All sessions (unfiltered view)'}
                                 </div>
@@ -261,11 +278,43 @@ function Dashboard() {
                                 </div>
                             </div>
                             {sessionId && (
-                                <div className={`flex shrink-0 items-center gap-2 border px-3 py-1.5 ${dead ? 'border-ds-ghost' : 'border-ds-acc'}`}>
-                                    <span className={`h-2 w-2 ${dead ? 'bg-ds-faint' : 'animate-[ds-pulse_1.6s_steps(1)_infinite] bg-ds-acc'}`} />
-                                    <span className={`font-mono text-[11px] font-bold tracking-[0.14em] ${dead ? 'text-ds-dim' : 'text-ds-acc'}`}>
-                                        {notFound ? 'NOT FOUND' : isClosed ? 'SESSION CLOSED' : 'LIVE'}
-                                    </span>
+                                <div className="flex w-full shrink-0 flex-wrap items-center justify-between gap-2 sm:w-auto sm:flex-col sm:items-end">
+                                    <div className={`flex items-center gap-2 border px-3 py-1.5 ${dead ? 'border-ds-ghost' : 'border-ds-acc'}`}>
+                                        <span className={`h-2 w-2 ${dead ? 'bg-ds-faint' : 'animate-[ds-pulse_1.6s_steps(1)_infinite] bg-ds-acc'}`} />
+                                        <span className={`font-mono text-[11px] font-bold tracking-[0.14em] ${dead ? 'text-ds-dim' : 'text-ds-acc'}`}>
+                                            {notFound ? 'NOT FOUND' : terminated ? 'TERMINATED' : isClosed ? 'SESSION CLOSED' : 'LIVE'}
+                                        </span>
+                                    </div>
+                                    {!dead && current && (ending === 'idle' || ending === 'failed') && (
+                                        <button
+                                            onClick={() => setEnding('confirm')}
+                                            className="cursor-pointer border border-ds-line px-3 py-1.5 font-mono text-[11px] font-bold tracking-[0.08em] text-ds-dim transition-colors hover:border-ds-crit hover:text-ds-crit"
+                                        >
+                                            Terminate session
+                                        </button>
+                                    )}
+                                    {!dead && (ending === 'confirm' || ending === 'sending') && (
+                                        <div className="flex items-center gap-2 font-mono text-[11px] font-bold tracking-[0.08em]">
+                                            <button
+                                                autoFocus
+                                                onClick={() => setEnding('idle')}
+                                                disabled={ending === 'sending'}
+                                                className="cursor-pointer border border-ds-line px-3 py-1.5 text-ds-dim transition-colors hover:text-ds-ink disabled:cursor-default"
+                                            >
+                                                Cancel
+                                            </button>
+                                            <button
+                                                onClick={terminate}
+                                                disabled={ending === 'sending'}
+                                                className="cursor-pointer border border-ds-crit bg-ds-crit px-3 py-1.5 text-ds-crit-ink disabled:cursor-default disabled:opacity-60"
+                                            >
+                                                {ending === 'sending' ? 'Disconnecting' : 'Disconnect attacker'}
+                                            </button>
+                                        </div>
+                                    )}
+                                    {!dead && ending === 'failed' && (
+                                        <span role="alert" className="font-mono text-[11px] text-ds-crit">Could not end the session. Try again.</span>
+                                    )}
                                 </div>
                             )}
                         </div>

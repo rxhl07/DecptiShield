@@ -144,7 +144,18 @@ export default function AttackerTerminal() {
             isProcessing = false;
         });
 
+        // The operator ended this session from the dashboard
+        socket.on('session_terminated', () => {
+            if (state !== 'REMOTE') return;
+            term.write('\r\nConnection to 192.168.1.100 closed by remote host.\r\nConnection to 192.168.1.100 closed.');
+            state = 'LOCAL';
+            commandBuffer = '';
+            isProcessing = false;
+            term.write(localPrompt);
+        });
+
         return () => {
+            socket.off('session_terminated');
             socket.off('terminal_chunk');
             socket.off('terminal_end');
             socket.disconnect();

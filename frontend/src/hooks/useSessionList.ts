@@ -15,6 +15,7 @@ export interface SessionSummary {
     status: 'active' | 'closed';
     threatScore: number;
     commandCount: number;
+    endedBy?: 'operator' | null;
 }
 
 // Active sessions first, newest first within each group

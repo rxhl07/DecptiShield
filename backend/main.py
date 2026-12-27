@@ -1,17 +1,20 @@
 import asyncio
 from contextlib import asynccontextmanager
+import ipaddress
 from pathlib import Path
 import sys
+import time
 import uuid
 import config
 from typing import Optional
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 from pydantic import BaseModel
 import socketio
 from socketio_server import sio
 from ssh_honeypot import start_ssh_honeypot
+from tunnel_ingress import start_tunnel_ingress
 import session_registry
 
 # The command engine lives at the repo root, shared with the SSH honeypot.
@@ -25,9 +28,12 @@ from shared.command_engine import VirtualFileSystem
 @asynccontextmanager
 async def lifespan(app: FastAPI):
   ssh_task = asyncio.create_task(start_ssh_honeypot(port=2222))
+  # For ngrok only; port 2222 works the same with or without it.
+  tunnel_task = asyncio.create_task(start_tunnel_ingress(port=2223))
   preload_task = asyncio.create_task(llm_client.preload())
   yield
   preload_task.cancel()
+  tunnel_task.cancel()
   ssh_task.cancel()
 
 
@@ -79,6 +85,8 @@ class WebTty(command_runner.ModelTty):
 
   async def _send_in_order(self, sid):
     while (text := await self._chunks.get()) is not None:
+      if self.closed:
+        continue  # the session is over; nothing more belongs on that screen
       # The browser turns \n into \r\n itself.
       await sio.emit("terminal_chunk", {"chunk": text.replace("\r\n", "\n")}, to=sid)
 
@@ -114,18 +122,61 @@ def get_severity_label(score: int) -> str:
   return "LOW"
 
 
-async def fetch_live_osint(
-    ip: str,
-    source_label: str = "LIVE INCOMING",
-    override_public_ip: str = None,
-):
-  global latest_profile
-  lookup_ip = override_public_ip if override_public_ip else ip
-  is_internal = False
+def _classify(ip: str) -> str:
+  """Where an address can be: "loopback", "lan", "public" or "unknown"."""
+  try:
+    address = ipaddress.ip_address(ip)
+  except ValueError:
+    return "unknown"
+  address = getattr(address, "ipv4_mapped", None) or address
+  if address.is_loopback:
+    return "loopback"
+  if address.is_global:
+    return "public"
+  # Private ranges, including the 172.20.x.x that iPhone hotspots hand out.
+  # Shared ranges such as a VPN's 100.x.x.x say nothing about the network.
+  return "lan" if address.is_private else "unknown"
 
-  # Check if incoming connection is pure local loopback or local subnet
-  if lookup_ip in ["127.0.0.1", "::1", "localhost"]:
-    is_internal = True
+
+_osint_cache = {}
+
+
+async def _look_up(ip: str = ""):
+  """
+  Location and provider of a public address from ip-api.com. With no address it
+  describes the network this server is on. Returns None if that isn't possible.
+  """
+  # The laptop may move to another network, so its own answer is kept briefly.
+  keep = 3600 if ip else 60
+  cached = _osint_cache.get(ip)
+  if cached and time.monotonic() - cached[0] < keep:
+    return cached[1]
+  try:
+    async with httpx.AsyncClient(timeout=3.0) as client:
+      response = await client.get(f"http://ip-api.com/json/{ip}")
+      data = response.json()
+  except Exception as e:
+    print(f"[OSINT Query Failed] {e!r}")
+    return None
+  if data.get("status") != "success":
+    return None
+  if len(_osint_cache) > 1000:
+    _osint_cache.clear()
+  _osint_cache[ip] = (time.monotonic(), data)
+  return data
+
+
+def _place(data: dict) -> str:
+  return ", ".join(filter(None, (data.get("city"), data.get("country")))) or "Undetermined Location"
+
+
+async def fetch_live_osint(ip: str, source_label: str = "LIVE INCOMING"):
+  global latest_profile
+  kind = _classify(ip)
+
+  if kind == "loopback":
+    # This machine, or a tunnel that didn't say who is behind it. Looking up our
+    # own address here would show the host's city and provider as the attacker's.
     profile = {
         "ip": f"{ip} (Host Loopback)",
         "geo": "Local Interface / Tunnel Endpoint",
@@ -133,11 +184,7 @@ async def fetch_live_osint(
         "org": "Internal Ingress",
         "type": f"{source_label} INTERCEPT",
     }
-    latest_profile = profile
-    return profile
-
-  if lookup_ip.startswith("192.168.") or lookup_ip.startswith("10."):
-    is_internal = True
+  elif kind == "lan":
     profile = {
         "ip": f"{ip} (LAN Node)",
         "geo": "Local Area Network",
@@ -145,34 +192,23 @@ async def fetch_live_osint(
         "org": "Intranet Attacker Machine",
         "type": f"{source_label} (LAN)",
     }
-    latest_profile = profile
-    return profile
+    # Everyone on this network reaches the internet through the same public
+    # address, so the network's location and provider are the attacker's too.
+    data = await _look_up()
+    if data:
+      profile["geo"] = _place(data)
+      profile["isp"] = data.get("isp") or "Unknown ISP"
+      profile["org"] = f"Public IP {data.get('query')}"
+  else:
+    data = await _look_up(ip) if kind == "public" else None
+    profile = {
+        "ip": ip,
+        "geo": _place(data) if data else "Undetermined Location",
+        "isp": (data.get("isp") or "Unknown ISP") if data else "External Provider",
+        "org": (data.get("org") or data.get("isp") or "Unknown Org") if data else "Remote Node",
+        "type": f"{source_label} {'WAN ' if data else ''}INTERCEPT",
+    }
 
-  # Remote WAN IP Lookup via ip-api.com
-  try:
-    async with httpx.AsyncClient(timeout=5.0) as client:
-      response = await client.get(f"http://ip-api.com/json/{lookup_ip}")
-      data = response.json()
-      if data.get("status") == "success":
-        profile = {
-            "ip": lookup_ip,
-            "geo": f"{data.get('city')}, {data.get('country')}",
-            "isp": data.get("isp", "Unknown ISP"),
-            "org": data.get("org", "Unknown Org"),
-            "type": f"{source_label} WAN INTERCEPT",
-        }
-        latest_profile = profile
-        return profile
-  except Exception as e:
-    print(f"[OSINT Query Failed] {e}")
-
-  profile = {
-      "ip": lookup_ip,
-      "geo": "Undetermined Location",
-      "isp": "External Provider",
-      "org": "Remote Node",
-      "type": f"{source_label} INTERCEPT",
-  }
   latest_profile = profile
   return profile
 
@@ -207,6 +243,21 @@ async def get_session_detail(session_id: str):
   if detail is None:
     raise HTTPException(status_code=404, detail="Session not found")
   return detail
+
+
+@app.post("/api/sessions/{session_id}/terminate")
+async def terminate_session(session_id: str, request: Request):
+  # This port is open to the network, attackers included, so only a browser on
+  # this machine may end sessions. A forwarded request came from somewhere else.
+  client = request.client.host if request.client else ""
+  if _classify(client) != "loopback" or "x-forwarded-for" in request.headers:
+    raise HTTPException(status_code=403, detail="Only available on the host")
+  if session_registry.get_session(session_id) is None:
+    raise HTTPException(status_code=404, detail="Session not found")
+  if not await session_registry.terminate_session(session_id):
+    raise HTTPException(status_code=409, detail="Session has already ended")
+  print(f"[Session] {session_id} terminated from the dashboard")
+  return {"status": "terminated"}
 
 
 @app.post("/internal/attacker-connected")
@@ -262,6 +313,16 @@ async def handle_disconnect(sid):
     del active_sessions[sid]
 
 
+async def end_web_session(sid, vfs):
+  """Disconnects a browser attacker, leaving the page ready for a new login."""
+  if active_sessions.get(sid) is not vfs:
+    return
+  active_sessions[sid] = WebSession(ip=vfs.ip)
+  if vfs.running_tty:
+    vfs.running_tty.close()
+  await sio.emit("session_terminated", {}, to=sid)
+
+
 async def announce_web_attacker(ip: str, session_id: str):
   """Background OSINT lookup for a web-terminal attacker, tagged with its session.
 
@@ -292,6 +353,9 @@ async def handle_web_terminal_command(sid, data):
   if not vfs.registered:
     vfs.registered = True
     await session_registry.register_session(vfs.session_id, vfs.ip, "WEB")
+    session_registry.set_terminator(
+        vfs.session_id, lambda: end_web_session(sid, vfs)
+    )
 
   if not vfs.osint_triggered:
     vfs.osint_triggered = True
@@ -325,6 +389,8 @@ async def handle_web_terminal_command(sid, data):
   session_avg_score = vfs.get_average_score()
 
   async with vfs.running:
+    if active_sessions.get(sid) is not vfs:
+      return  # ended while this command was waiting its turn
     tty = vfs.running_tty = WebTty(vfs, sid)
     try:
       result = await command_runner.run(command, vfs, tty)
@@ -333,8 +399,10 @@ async def handle_web_terminal_command(sid, data):
     finally:
       vfs.running_tty = None
       await tty.finish()
-      # Always sent: without it the browser never shows another prompt.
-      await sio.emit("terminal_end", {}, to=sid)
+      # Without this the browser never shows another prompt. Once the session
+      # has been ended, the page is back at its own local prompt instead.
+      if active_sessions.get(sid) is vfs:
+        await sio.emit("terminal_end", {}, to=sid)
   if result and result.intel:
     print(f"[INTEL] {sid}: {result.intel}")
   ai_full_text = tty.transcript

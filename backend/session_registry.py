@@ -5,11 +5,15 @@ Sessions page can update live. Data is lost when the backend restarts.
 """
 
 import datetime
+import inspect
 from socketio_server import sio
 
 MAX_LOGS_PER_SESSION = 500
 
 sessions = {}
+
+# How to cut each live session's connection: id -> function (may be async).
+_terminators = {}
 
 
 def _now_iso() -> str:
@@ -28,6 +32,7 @@ def _summary(s: dict) -> dict:
       "status": s["status"],
       "threatScore": s["threatScore"],
       "commandCount": s["commandCount"],
+      "endedBy": s["endedBy"],
   }
 
 
@@ -52,6 +57,7 @@ async def register_session(session_id: str, ip: str, source: str):
       "status": "active",
       "threatScore": 0,
       "commandCount": 0,
+      "endedBy": None,  # "operator" when ended from the dashboard
       "profile": None,
       "logs": [],
   }
@@ -96,7 +102,28 @@ async def record_command(
   await _emit(s)
 
 
+def set_terminator(session_id: str, terminate):
+  _terminators[session_id] = terminate
+
+
+async def terminate_session(session_id: str) -> bool:
+  """Disconnects a live attacker. Returns False if the session isn't live."""
+  s = sessions.get(session_id)
+  terminate = _terminators.pop(session_id, None)
+  if not s or s["status"] != "active" or not terminate:
+    return False
+  s["endedBy"] = "operator"
+  try:
+    result = terminate()
+    if inspect.isawaitable(result):
+      await result
+  finally:
+    await close_session(session_id)
+  return True
+
+
 async def close_session(session_id: str):
+  _terminators.pop(session_id, None)
   s = sessions.get(session_id) if session_id else None
   if not s or s["status"] == "closed":
     return

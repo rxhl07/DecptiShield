@@ -8,6 +8,7 @@ import asyncssh
 import httpx
 from socketio_server import sio
 import session_registry
+import tunnel_ingress
 
 # The command engine lives at the repo root, shared with the web terminal.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -272,11 +273,14 @@ class SSHHoneypotServer(asyncssh.SSHServer):
     self.session_id = f"SSH-{str(uuid.uuid4())[:6]}"
     self.username = None
     self.password = None
+    self._conn = None
 
   def connection_made(self, conn):
+    self._conn = conn
     peername = conn.get_extra_info("peername")
     if peername:
-      self.client_ip = peername[0]
+      # Through ngrok the peer is this machine; the tunnel knows the real address.
+      self.client_ip = tunnel_ingress.real_address(peername) or peername[0]
       print(f"[SSH Server] Inbound connection detected from: {self.client_ip}")
 
   def connection_lost(self, exc):
@@ -287,6 +291,9 @@ class SSHHoneypotServer(asyncssh.SSHServer):
 
   def validate_password(self, username, password):
     self.username, self.password = username, password
+    # abort() just drops the connection, as if sshd had been killed. A clean
+    # close would send the library's own goodbye message.
+    session_registry.set_terminator(self.session_id, self._conn.abort)
     asyncio.create_task(
         session_registry.register_session(
             self.session_id, self.client_ip, "SSH"
