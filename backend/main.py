@@ -16,8 +16,8 @@ import session_registry
 
 # The command engine lives at the repo root, shared with the SSH honeypot.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import command_runner
 import llm_client
-from shared import command_engine
 from shared.command_engine import VirtualFileSystem
 
 
@@ -66,6 +66,27 @@ class AttackerProfileRequest(BaseModel):
   sessionId: Optional[str] = None
 
 
+class WebTty(command_runner.ModelTty):
+  """The browser terminal: it shows output as it happens, but can't send keys."""
+
+  def __init__(self, vfs, sid):
+    super().__init__(vfs, asyncio.get_running_loop())
+    self._chunks = asyncio.Queue()
+    self._sender = asyncio.create_task(self._send_in_order(sid))
+
+  def send(self, text):
+    self._loop.call_soon_threadsafe(self._chunks.put_nowait, text)
+
+  async def _send_in_order(self, sid):
+    while (text := await self._chunks.get()) is not None:
+      # The browser turns \n into \r\n itself.
+      await sio.emit("terminal_chunk", {"chunk": text.replace("\r\n", "\n")}, to=sid)
+
+  async def finish(self):
+    self._loop.call_soon(self._chunks.put_nowait, None)
+    await self._sender
+
+
 class WebSession(VirtualFileSystem):
   """Engine state plus the web terminal's own connection details."""
 
@@ -76,6 +97,8 @@ class WebSession(VirtualFileSystem):
     # Stable id for this web-terminal socket; registered on first command
     self.session_id = f"WEB-{str(uuid.uuid4())[:6]}"
     self.registered = False
+    self.running = asyncio.Lock()  # one command at a time
+    self.running_tty = None
 
 
 active_sessions = {}
@@ -232,6 +255,8 @@ async def handle_connect(sid, environ):
 async def handle_disconnect(sid):
   if sid in active_sessions:
     vfs = active_sessions[sid]
+    if vfs.running_tty:
+      vfs.running_tty.close()
     if getattr(vfs, "registered", False):
       await session_registry.close_session(vfs.session_id)
     del active_sessions[sid]
@@ -299,23 +324,20 @@ async def handle_web_terminal_command(sid, data):
   vfs.add_score(current_cmd_score)
   session_avg_score = vfs.get_average_score()
 
-  # Tiered dispatch: the model only sees commands that need invented output.
-  result = command_engine.handle_command(command, vfs)
-  if result.intel:
+  async with vfs.running:
+    tty = vfs.running_tty = WebTty(vfs, sid)
+    try:
+      result = await command_runner.run(command, vfs, tty)
+      if not tty.at_line_start:
+        tty.write("\n", log=False)
+    finally:
+      vfs.running_tty = None
+      await tty.finish()
+      # Always sent: without it the browser never shows another prompt.
+      await sio.emit("terminal_end", {}, to=sid)
+  if result and result.intel:
     print(f"[INTEL] {sid}: {result.intel}")
-
-  ai_full_text = result.output
-  if not result.needs_llm:
-    if ai_full_text:
-      await sio.emit("terminal_chunk", {"chunk": ai_full_text + "\n"}, to=sid)
-  else:
-    lines = []
-    async for line in llm_client.stream_reply(command, vfs):
-      lines.append(line)
-      await sio.emit("terminal_chunk", {"chunk": line + "\n"}, to=sid)
-    ai_full_text = "\n".join(lines)
-
-  await sio.emit("terminal_end", {}, to=sid)
+  ai_full_text = tty.transcript
 
   dashboard_data = {
       "sessionId": vfs.session_id,

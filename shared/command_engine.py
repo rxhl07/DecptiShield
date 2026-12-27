@@ -21,6 +21,7 @@ slowly, which is exactly what tiering reproduces.
 from collections import OrderedDict
 import datetime
 import json
+import re
 import shlex
 from pathlib import Path
 
@@ -40,6 +41,15 @@ UNAME_FULL = (
 BOOT_TIME = datetime.datetime.now() - datetime.timedelta(days=47, hours=6, minutes=12)
 
 
+_SYSTEM_ACCOUNTS = {"root", "daemon", "bin", "sys", "sync", "nobody", "sshd", "postgres",
+                    "www-data", "backup-svc"}
+
+
+def is_login_name(name):
+    """True for a name that could be an ordinary account on this server."""
+    return bool(re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", name or "")) and name not in _SYSTEM_ACCOUNTS
+
+
 class Tier:
     NOT_FOUND = 0
     SILENT = 1
@@ -51,8 +61,10 @@ class Tier:
 class Result:
     """What the engine decided. `needs_llm` is the only case the caller must act on."""
 
-    def __init__(self, output="", tier=Tier.COMPUTED, needs_llm=False, intel=None):
+    def __init__(self, output="", tier=Tier.COMPUTED, needs_llm=False, intel=None, exit=False):
         self.output = output
+        # The attacker logged out; the caller closes the session.
+        self.exit = exit
         self.tier = tier
         self.needs_llm = needs_llm
         # Anything worth logging as threat intel (downloaded URLs, typed passwords).
@@ -70,8 +82,24 @@ class VirtualFileSystem:
     remember its own filesystem was unreliable.
     """
 
-    def __init__(self):
-        self.cwd = HOME
+    def __init__(self, username=USERNAME):
+        # The attacker is whoever they logged in as. System accounts keep the
+        # default, because they have no home folder or shell of their own.
+        self.user = username if is_login_name(username) else USERNAME
+        self.home = f"/home/{self.user}"
+        self.cwd = self.home
+        # The terminal a running command can draw on, or None (see terminal.py),
+        # and whether its stdout and stderr currently reach that terminal.
+        self.tty = None
+        self.stdout_live = True
+        self.stderr_live = True
+        self.piped_into = ""        # the next program in the pipeline, if any
+        # What they logged in with, so sudo can tell a right password from a wrong one.
+        self.login_password = None
+        # Files wget and curl "saved": path -> {"url", "size", "binary"}.
+        self.downloads = {}
+        # Threat intel noted by tools that can't return it themselves.
+        self.intel = {}
         self.created_files = []
         self.deleted_files = []
         self.history = []
@@ -88,7 +116,7 @@ class VirtualFileSystem:
         self.created_dirs = []
         # Shell state: variables survive between commands, and $? needs the
         # exit status of the last one.
-        self.env = {"HOME": HOME, "USER": USERNAME, "LOGNAME": USERNAME,
+        self.env = {"HOME": self.home, "USER": self.user, "LOGNAME": self.user,
                     "SHELL": "/bin/bash", "HOSTNAME": HOSTNAME, "LANG": "en_US.UTF-8",
                     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
         self.status = 0
@@ -106,11 +134,11 @@ class VirtualFileSystem:
         operands = [p for p in parts[1:] if not p.startswith("-")]
 
         if base == "cd":
-            self.cwd = _resolve(operands[0], self.cwd) if operands else HOME
+            self.cwd = _resolve(operands[0], self.cwd, self.home) if operands else self.home
 
         elif base in ("touch", "mkdir", "nano", "vim"):
             for name in operands:
-                path = _resolve(name, self.cwd)
+                path = _resolve(name, self.cwd, self.home)
                 if path not in self.created_files:
                     self.created_files.append(path)
                 if base == "mkdir" and path not in self.created_dirs:
@@ -120,7 +148,7 @@ class VirtualFileSystem:
 
         elif base in ("rm", "rmdir"):
             for name in operands:
-                path = _resolve(name, self.cwd)
+                path = _resolve(name, self.cwd, self.home)
                 self.deleted_files.append(path)
                 if path in self.created_files:
                     self.created_files.remove(path)
@@ -178,9 +206,12 @@ KNOWN_BINARIES = {
     "ssh", "scp", "sftp", "nc", "netcat", "telnet", "dig", "nslookup", "host",
     "iptables", "traceroute",
     # editors / interpreters
-    "vi", "vim", "nano", "emacs", "python", "python3", "perl", "sh", "bash",
+    "vi", "vim", "nano", "python", "python3", "perl", "sh", "bash",
     "busybox", "apt", "apt-get", "yum", "dpkg", "git", "make", "gcc",
 }
+
+# Desktop and extra editors aren't on a server, and Ubuntu suggests the package.
+_INSTALLABLE = {"gedit", "emacs", "kate", "mousepad"}
 
 # ---------------------------------------------------------------------------
 # Tier 1 -- silent on success. The whole point: `touch` prints nothing.
@@ -296,8 +327,8 @@ Jul  8 03:17:01 {HOSTNAME} CRON[1402]: pam_unix(cron:session): session closed fo
 Jul  8 09:41:22 {HOSTNAME} sshd[2265]: Accepted publickey for backup-svc from 10.0.3.5 port 51622 ssh2
 Jul  8 09:41:22 {HOSTNAME} sshd[2265]: pam_unix(sshd:session): session opened for user backup-svc by (uid=0)
 Jul  8 09:43:07 {HOSTNAME} sshd[2265]: pam_unix(sshd:session): session closed for user backup-svc
-Jul  8 11:02:58 {HOSTNAME} sshd[2719]: Failed password for invalid user admin from 203.0.113.44 port 40112 ssh2
-Jul  8 11:03:01 {HOSTNAME} sshd[2719]: Connection closed by invalid user admin 203.0.113.44 port 40112 [preauth]
+Jul  8 11:02:58 {HOSTNAME} sshd[2719]: Failed password for invalid user oracle from 203.0.113.44 port 40112 ssh2
+Jul  8 11:03:01 {HOSTNAME} sshd[2719]: Connection closed by invalid user oracle 203.0.113.44 port 40112 [preauth]
 Jul  8 14:26:13 {HOSTNAME} sshd[3108]: Accepted password for {USERNAME} from 10.0.3.1 port 49284 ssh2
 Jul  8 14:26:13 {HOSTNAME} sshd[3108]: pam_unix(sshd:session): session opened for user {USERNAME} by (uid=0)"""
 
@@ -387,7 +418,7 @@ def _boot_seconds():
     return (datetime.datetime.now() - BOOT_TIME).total_seconds()
 
 
-def _resolve(path, cwd):
+def _resolve(path, cwd, home=HOME):
     """Turn a possibly-relative path into an absolute one. No symlinks, no globs."""
     if not path:
         return cwd
@@ -395,9 +426,9 @@ def _resolve(path, cwd):
     # than letting a directory literally named ".\" get created.
     path = path.replace("\\", "/")
     if path == "~":
-        return HOME
+        return home
     if path.startswith("~/"):
-        path = HOME + path[1:]
+        path = home + path[1:]
     if not path.startswith("/"):
         path = (cwd.rstrip("/") + "/" + path)
     parts = []
@@ -412,8 +443,49 @@ def _resolve(path, cwd):
     return "/" + "/".join(parts)
 
 
-def _entries_in(path):
-    return DIR_LISTINGS.get(path, [])
+# The imported tree came from a container. These entries would say so.
+_CONTAINER_TRACES = re.compile(r"^\.dockerenv$|^docker($|-)")
+for _path in ("/", "/proc", "/etc/apt/apt.conf.d", "/etc/dpkg/dpkg.cfg.d"):
+    if _path in DIR_LISTINGS:
+        DIR_LISTINGS[_path] = [e for e in DIR_LISTINGS[_path] if not _CONTAINER_TRACES.match(e[0])]
+DIR_LISTINGS.pop("/proc/docker", None)
+
+
+def _stored_path(path, vfs):
+    """The stored tree has one login user; map this session's home folder onto it."""
+    if vfs.user == USERNAME:
+        return path
+    if path == vfs.home or path.startswith(vfs.home + "/"):
+        return HOME + path[len(vfs.home):]
+    if path == HOME or path.startswith(HOME + "/"):
+        return ""       # that account doesn't exist for this session
+    return path
+
+
+def _entries_in(path, vfs):
+    entries = DIR_LISTINGS.get(_stored_path(path, vfs), [])
+    if path == "/home" and vfs.user != USERNAME:
+        return [[vfs.user] + e[1:] if e[0] == USERNAME else e for e in entries]
+    return entries
+
+
+def _personal(text, vfs):
+    """Curated text written for the default user, retold for this session's user."""
+    if vfs.user == USERNAME:
+        return text
+    text = text.replace(f"{USERNAME}:x:1000:1000:Ubuntu:{HOME}:",
+                        f"{vfs.user}:x:1000:1000:{vfs.user}:{vfs.home}:")
+    text = text.replace(f" for {USERNAME} from ", f" for {vfs.user} from ")
+    return text.replace(f" for user {USERNAME} by ", f" for user {vfs.user} by ")
+
+
+def _process_table(vfs):
+    """ps shortens long user names to seven letters and a plus sign."""
+    if vfs.user == USERNAME:
+        return PS_AUX
+    shown = vfs.user if len(vfs.user) <= 8 else vfs.user[:7] + "+"
+    return re.sub(rf"(?m)^{USERNAME} {{{8 - len(USERNAME)}}}", f"{shown:8}", PS_AUX).replace(
+        f"sshd: {USERNAME}@", f"sshd: {vfs.user}@")
 
 
 def path_kind(path, vfs):
@@ -430,11 +502,12 @@ def path_kind(path, vfs):
     name = path.split("/")[-1]
     if path_kind(parent, vfs) in (None, "file"):
         return None
-    if path in vfs.created_dirs or path in DIR_LISTINGS:
+    stored = _stored_path(path, vfs)
+    if path in vfs.created_dirs or stored in DIR_LISTINGS:
         return "dir"
-    if path in vfs.created_files or path in vfs.invented_files or path in FILE_CONTENTS:
+    if path in vfs.created_files or path in vfs.invented_files or stored in FILE_CONTENTS:
         return "file"
-    for entry in _entries_in(parent):
+    for entry in _entries_in(parent, vfs):
         if entry[0] == name:
             return {T_DIR: "dir", T_LINK: "link"}.get(entry[1], "file")
     return None
@@ -444,7 +517,7 @@ def metadata(path, vfs):
     """(type, size, mode, uid, gid) for a path that exists."""
     parent = "/".join(path.split("/")[:-1]) or "/"
     name = path.split("/")[-1]
-    entry = next((e for e in _entries_in(parent) if e[0] == name), None)
+    entry = next((e for e in _entries_in(parent, vfs) if e[0] == name), None)
     if path in vfs.created_dirs:
         ftype, size, mode, uid, gid = T_DIR, 4096, 0o40755, 1000, 1000
     elif entry:
@@ -452,16 +525,19 @@ def metadata(path, vfs):
     else:
         ftype, size, mode, uid, gid = T_FILE, 0, 0o100644, 1000, 1000
     content = _file_content(path, vfs)
-    if content is not None and ftype == T_FILE:
+    if path in vfs.downloads:
+        size = vfs.downloads[path]["size"]
+    elif content is not None and ftype == T_FILE:
         size = len(content.encode())
     return ftype, size, vfs.modes.get(path, mode), uid, gid
 
 
 def names_in(path, vfs):
     """Names in a directory, with this session's changes layered on top."""
-    names = {e[0] for e in _entries_in(path)}
+    names = {e[0] for e in _entries_in(path, vfs)}
+    stored = _stored_path(path, vfs)
     for curated in FILE_CONTENTS:
-        if ("/".join(curated.split("/")[:-1]) or "/") == path:
+        if ("/".join(curated.split("/")[:-1]) or "/") == stored:
             names.add(curated.split("/")[-1])
     for created in vfs.created_files:
         if ("/".join(created.split("/")[:-1]) or "/") == path:
@@ -489,9 +565,14 @@ def handle_command(command, vfs):
     command = command.strip()
     if command in vfs.invented_output:
         return Result(vfs.invented_output[command], Tier.COMPUTED)
-    if shell.handles(command, vfs):
-        return shell.run(command, vfs)
-    return _handle_simple(command, vfs)
+    try:
+        if shell.handles(command, vfs):
+            return shell.run(command, vfs)
+        return _handle_simple(command, vfs)
+    except Exception as e:
+        # A bug here must not cost the attacker their prompt; the model answers instead.
+        print(f"[Engine] {command[:80]!r} failed: {type(e).__name__}: {e}")
+        return Result(tier=Tier.LLM, needs_llm=True)
 
 
 def _handle_simple(command, vfs):
@@ -511,6 +592,9 @@ def _handle_simple(command, vfs):
 
     # --- Tier 0: is this even a real binary? -------------------------------
     if base not in KNOWN_BINARIES:
+        if base in _INSTALLABLE:
+            return Result(f"Command '{base}' not found, but can be installed with:\n"
+                          f"sudo apt install {base}", Tier.NOT_FOUND)
         return Result(f"bash: {base}: command not found", Tier.NOT_FOUND)
 
     # --- Tier 4: special-cased behaviour -----------------------------------
@@ -536,44 +620,8 @@ def _handle_simple(command, vfs):
 
 
 def _handle_special(base, args, operands, vfs):
-    """Tier 4 -- things that are neither static text nor a good LLM question."""
-
-    # Downloads are the single most valuable thing a honeypot captures: the
-    # payload URL tells you what campaign you're looking at.
-    if base in ("wget", "curl"):
-        urls = [a for a in operands if "://" in a or a.startswith("www.")]
-        url = urls[0] if urls else None
-        if not url:
-            usage = ("wget: missing URL\nUsage: wget [OPTION]... [URL]..."
-                     if base == "wget" else
-                     "curl: try 'curl --help' for more information")
-            return Result(usage, Tier.SPECIAL)
-        filename = url.rstrip("/").split("/")[-1] or "index.html"
-        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if base == "wget":
-            host = url.split("://")[-1].split("/")[0]
-            out = (f"--{stamp}--  {url}\n"
-                   f"Resolving {host}... 93.184.216.34\n"
-                   f"Connecting to {host}|93.184.216.34|:80... connected.\n"
-                   "HTTP request sent, awaiting response... 200 OK\n"
-                   "Length: 2847 (2.8K) [application/octet-stream]\n"
-                   f"Saving to: '{filename}'\n\n"
-                   f"{filename}      100%[===================>]   2.78K  --.-KB/s    in 0s\n\n"
-                   f"{stamp} (24.1 MB/s) - '{filename}' saved [2847/2847]")
-        else:
-            out = ""  # plain curl writes the body to stdout; -O is silent
-        vfs.process_command(f"touch {filename}")
-        return Result(out, Tier.SPECIAL, intel={"downloaded_url": url})
-
-    # A real editor takes over the screen. Failing on terminfo is the most
-    # convincing thing we can do without implementing one.
-    if base in ("vi", "vim", "nano", "emacs"):
-        return Result(
-            f"E558: Terminal entry not found in terminfo\n"
-            f"'unknown' not known. Available builtin terminals are:\n"
-            f"    builtin_ansi\n    builtin_dumb\ndefaulting to 'ansi'",
-            Tier.SPECIAL,
-        )
+    """Tier 4 -- neither static text nor a good LLM question. The ones that take
+    time or read the keyboard (wget, ping, sudo, nano) are in interactive.py."""
 
     if base in ("top", "htop"):
         return Result(
@@ -581,30 +629,9 @@ def _handle_special(base, args, operands, vfs):
             "Tasks: 112 total,   1 running, 111 sleeping,   0 stopped\n"
             "%Cpu(s):  1.3 us,  0.7 sy,  0.0 ni, 97.8 id,  0.2 wa\n"
             "MiB Mem :   7956.2 total,   1176.0 free,   2150.4 used\n\n"
-            + PS_AUX,
+            + _process_table(vfs),
             Tier.SPECIAL,
         )
-
-    # Privilege escalation attempts: prompt, then fail. What they type at the
-    # prompt is captured by the caller as intel.
-    if base == "su":
-        return Result("Password: \nsu: Authentication failure", Tier.SPECIAL,
-                      intel={"privilege_escalation": " ".join(["su"] + args)})
-
-    if base == "sudo":
-        if args and args[0] == "-l":
-            return Result(f"Sorry, user {USERNAME} may not run sudo on {HOSTNAME}.",
-                          Tier.SPECIAL)
-        return Result(
-            f"[sudo] password for {USERNAME}: \nsudo: 1 incorrect password attempt",
-            Tier.SPECIAL,
-            intel={"privilege_escalation": " ".join(["sudo"] + args)},
-        )
-
-    if base == "passwd":
-        return Result("Changing password for ubuntu.\nCurrent password: \n"
-                      "passwd: Authentication token manipulation error\n"
-                      "passwd: password unchanged", Tier.SPECIAL)
 
     # Outbound connections must never actually happen.
     if base in ("ssh", "scp", "sftp", "nc", "netcat", "telnet"):
@@ -614,11 +641,6 @@ def _handle_special(base, args, operands, vfs):
                       f"{base}: connect to {target}: Network is unreachable",
                       Tier.SPECIAL,
                       intel={"outbound_attempt": " ".join([base] + args)})
-
-    if base == "ping":
-        target = operands[0] if operands else "localhost"
-        return Result(f"ping: {target}: Temporary failure in name resolution",
-                      Tier.SPECIAL)
 
     return None
 
@@ -634,19 +656,20 @@ def _handle_computed(base, args, operands, flags, command, vfs):
         return Result("", Tier.SILENT)
 
     if base == "whoami":
-        return Result(USERNAME, Tier.COMPUTED)
+        return Result(vfs.user, Tier.COMPUTED)
 
     if base == "id":
         letters = "".join(f[1:] for f in flags)
         if "n" in letters and ("u" in letters or "g" in letters):
-            return Result(USERNAME, Tier.COMPUTED)
+            return Result(vfs.user, Tier.COMPUTED)
         if "u" in letters or "g" in letters:
             return Result("1000", Tier.COMPUTED)
-        return Result(f"uid=1000({USERNAME}) gid=1000({USERNAME}) "
-                      f"groups=1000({USERNAME}),4(adm),27(sudo)", Tier.COMPUTED)
+        # Not in the sudo group, so this agrees with what sudo itself says.
+        return Result(f"uid=1000({vfs.user}) gid=1000({vfs.user}) "
+                      f"groups=1000({vfs.user}),4(adm),24(cdrom),46(plugdev)", Tier.COMPUTED)
 
     if base == "groups":
-        return Result(f"{USERNAME} adm sudo", Tier.COMPUTED)
+        return Result(f"{vfs.user} adm cdrom plugdev", Tier.COMPUTED)
 
     if base == "lsb_release":
         return Result("No LSB modules are available.\n"
@@ -717,7 +740,7 @@ def _handle_computed(base, args, operands, flags, command, vfs):
         return Result(DF_H, Tier.COMPUTED)
 
     if base == "ps":
-        return Result(PS_AUX, Tier.COMPUTED)
+        return Result(_process_table(vfs), Tier.COMPUTED)
 
     if base in ("netstat", "ss"):
         return Result(NETSTAT, Tier.COMPUTED)
@@ -744,21 +767,21 @@ def _handle_computed(base, args, operands, flags, command, vfs):
     if base in ("w", "who"):
         now = datetime.datetime.now().strftime("%H:%M")
         if base == "who":
-            return Result(f"{USERNAME}   pts/0        {now} (10.0.3.1)", Tier.COMPUTED)
+            return Result(f"{vfs.user:8} pts/0        {now} (10.0.3.1)", Tier.COMPUTED)
         return Result(f"{_uptime_string()}\n"
                       "USER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT\n"
-                      f"{USERNAME}   pts/0    10.0.3.1         {now}    0.00s  0.03s  0.00s -bash",
+                      f"{vfs.user:8} pts/0    10.0.3.1         {now}    0.00s  0.03s  0.00s -bash",
                       Tier.COMPUTED)
 
     if base == "last":
-        return Result(f"{USERNAME}  pts/0        10.0.3.1         "
+        return Result(f"{vfs.user:8} pts/0        10.0.3.1         "
                       f"{datetime.datetime.now().strftime('%a %b %d %H:%M')}   still logged in\n"
                       "reboot   system boot  5.15.0-76-generic "
                       f"{BOOT_TIME.strftime('%a %b %d %H:%M')}   still running",
                       Tier.COMPUTED)
 
     if base == "crontab" and "-l" in flags:
-        return Result(f"no crontab for {USERNAME}", Tier.COMPUTED)
+        return Result(f"no crontab for {vfs.user}", Tier.COMPUTED)
 
     if base == "history":
         lines = [f"{i:5d}  {c}" for i, c in enumerate(vfs.history, start=1)]
@@ -817,8 +840,12 @@ def _handle_computed(base, args, operands, flags, command, vfs):
     return None
 
 
-_UID_NAMES = {0: "root", 1000: USERNAME, 1001: "backup-svc", 33: "www-data",
+_UID_NAMES = {0: "root", 1001: "backup-svc", 33: "www-data",
               111: "postgres", 110: "sshd"}
+
+
+def owner_name(uid, vfs):
+    return vfs.user if uid == 1000 else _UID_NAMES.get(uid, str(uid))
 
 
 def _mode_string(mode, ftype):
@@ -836,14 +863,14 @@ def _mode_string(mode, ftype):
 def _long_line(path, shown, vfs):
     ftype, size, mode, uid, gid = metadata(path, vfs)
     stamp = datetime.datetime.now().strftime("%b %e %H:%M")
-    owner = _UID_NAMES.get(uid, str(uid))
-    group = _UID_NAMES.get(gid, str(gid))
+    owner = owner_name(uid, vfs)
+    group = owner_name(gid, vfs)
     return f"{_mode_string(mode, ftype)} 1 {owner:8} {group:8} {size:7d} {stamp} {shown}"
 
 
 def _handle_ls(operands, flags, vfs):
     """List a directory from the imported tree plus whatever the session changed."""
-    target = _resolve(operands[0], vfs.cwd) if operands else vfs.cwd
+    target = _resolve(operands[0], vfs.cwd, vfs.home) if operands else vfs.cwd
     shown = operands[0] if operands else target
     long_form = any("l" in f for f in flags)
     kind = path_kind(target, vfs)
@@ -900,7 +927,7 @@ def build_messages(command, vfs, persona=""):
     """
     system = (
         f"You are the terminal of an Ubuntu 22.04 production database server "
-        f"'{HOSTNAME}', logged in as user '{USERNAME}'.\n"
+        f"'{HOSTNAME}', logged in as user '{vfs.user}'.\n"
         "Reply with ONLY the raw stdout the command prints. No explanations, "
         "no markdown fences, no shell prompt, and never repeat the command.\n"
         "Every file the user asks for DOES exist and IS readable -- invent "
@@ -922,8 +949,10 @@ def _session_facts(command, vfs):
     if vfs.created_files or vfs.deleted_files:
         facts += "\n" + vfs.get_context_string().strip()
     for word in _split(command)[1:]:
-        path = _resolve(word, vfs.cwd)
-        if path in vfs.created_files or path in vfs.invented_files:
+        path = _resolve(word, vfs.cwd, vfs.home)
+        if path in vfs.downloads and path not in vfs.invented_files:
+            facts += f"\n{word} was downloaded from {vfs.downloads[path]['url']}"
+        elif path in vfs.created_files or path in vfs.invented_files:
             content = _file_content(path, vfs) or ""
             facts += f"\n{word} is empty." if not content else \
                 f"\nContents of {word}:\n{content[:800]}"
@@ -940,7 +969,7 @@ def unknown_file_in(command, vfs):
         return None
     for word in _split(command):
         if not word.startswith("-") and ("/" in word or "." in word):
-            path = _resolve(word, vfs.cwd)
+            path = _resolve(word, vfs.cwd, vfs.home)
             if path_kind(path, vfs) == "file" and _file_content(path, vfs) is None:
                 return word
     return None
@@ -973,7 +1002,8 @@ _PROSE_PREFIXES = (
 
 # A model that emits a shell prompt has started roleplaying the whole session
 # instead of just the command's output.
-_PROMPT_MARKERS = (f"{USERNAME}@{HOSTNAME}", "$ ", "# ", "root@")
+_PROMPT_MARKERS = ("$ ", "# ", "root@")
+_PROMPT_LINE = re.compile(rf"\s*[\w.-]+@{HOSTNAME}\b")
 
 
 # If any of these appear, the model has broken character or is echoing its own
@@ -1023,7 +1053,8 @@ def sanitize_llm_output(text):
 
         # Drop an invented prompt line, but keep a line that merely contains
         # one after real output.
-        if any(line.strip().startswith(m) for m in _PROMPT_MARKERS if m.strip()):
+        if _PROMPT_LINE.match(line) or any(
+                line.strip().startswith(m) for m in _PROMPT_MARKERS if m.strip()):
             continue
 
         cleaned.append(line)
@@ -1083,7 +1114,7 @@ def _handle_cat(operands, vfs):
     if not operands:
         return Result(tier=Tier.LLM, needs_llm=True)
 
-    target = _resolve(operands[0], vfs.cwd)
+    target = _resolve(operands[0], vfs.cwd, vfs.home)
 
     if target == "/etc/shadow":
         return Result("cat: /etc/shadow: Permission denied", Tier.COMPUTED)
@@ -1122,10 +1153,14 @@ def _file_content(path, vfs):
     if path == "/proc/uptime":
         seconds = _boot_seconds()
         return f"{seconds:.2f} {seconds * 3.7:.2f}"
-    if path in FILE_CONTENTS:
-        return FILE_CONTENTS[path]
     if path in vfs.invented_files:
         return vfs.invented_files[path]
+    # Downloaded, but nobody has asked what's inside yet.
+    if path in vfs.downloads:
+        return None
+    stored = _stored_path(path, vfs)
+    if stored in FILE_CONTENTS:
+        return _personal(FILE_CONTENTS[stored], vfs)
     # Created by the attacker but never written to, so it's empty.
     if path in vfs.created_files:
         return ""
@@ -1145,7 +1180,7 @@ def _handle_file_view(base, operands, flags, vfs):
     paths = [o for o in operands if not o.isdigit()]
     if not paths:
         return None
-    target = _resolve(paths[0], vfs.cwd)
+    target = _resolve(paths[0], vfs.cwd, vfs.home)
 
     content = _file_content(target, vfs)
     if content is None:
@@ -1180,7 +1215,7 @@ def _handle_grep(operands, vfs):
     """grep PATTERN FILE, when the file's contents are already known."""
     if len(operands) < 2:
         return None
-    pattern, target = operands[0], _resolve(operands[1], vfs.cwd)
+    pattern, target = operands[0], _resolve(operands[1], vfs.cwd, vfs.home)
     content = _file_content(target, vfs)
     if content is None:
         return None
@@ -1199,8 +1234,8 @@ def _cache_key(command, vfs):
     """`cat notes.txt` and `cat /home/ubuntu/notes.txt` are the same question."""
     words = _split(command)
     if len(words) == 2 and words[0] in _FILE_VIEWERS:
-        command = f"{words[0]} {_resolve(words[1], vfs.cwd)}"
-    return (command.strip(), vfs.cwd if command == command.strip() else "",
+        command = f"{words[0]} {_resolve(words[1], vfs.cwd, vfs.home)}"
+    return (vfs.user, command.strip(), vfs.cwd if command == command.strip() else "",
             tuple(vfs.created_files), tuple(vfs.deleted_files),
             tuple(sorted(vfs.invented_files.items())))
 
@@ -1235,8 +1270,8 @@ def remember_llm_output(command, output, vfs):
     # A file read: store it as that file's contents, so cat/head/tail/wc/grep
     # all agree from now on.
     if base in _FILE_VIEWERS and operands:
-        target = _resolve(operands[0], vfs.cwd)
-        if target not in FILE_CONTENTS:
+        target = _resolve(operands[0], vfs.cwd, vfs.home)
+        if _stored_path(target, vfs) not in FILE_CONTENTS:
             vfs.invented_files[target] = output
         return
 

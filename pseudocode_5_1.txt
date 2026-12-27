@@ -1,0 +1,15 @@
+Pseudocode 5.1: HANDLE_COMMAND(cmd, vfs)
+parts <- SHELL_SPLIT(cmd)
+if parts is empty: return Result("", SILENT)
+base <- parts[0]; flags <- args starting with "-"; operands <- other args
+if base not in KNOWN_BINARIES:
+	return Result("bash: " + base + ": command not found", NOT_FOUND)
+r <- SPECIAL(base, args, operands, vfs)      	// wget, sudo, ssh, vim, top ...
+if r is not null: return r
+if base in SILENT_COMMANDS:
+	if any flag in VERBOSE_FLAGS: return Result(needs_llm = true)
+	vfs.PROCESS(cmd)                         	// cd, touch, mkdir, rm ...
+	return Result("", SILENT)
+r <- COMPUTED(base, args, operands, flags, cmd, vfs)  // pwd, ls, cat, ps, cache
+if r is not null: return r
+return Result(needs_llm = true)

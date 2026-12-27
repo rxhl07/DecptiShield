@@ -270,15 +270,18 @@ function Dashboard() {
                             )}
                         </div>
                         <div className="mt-5 grid grid-cols-2 gap-x-6 gap-y-4 md:grid-cols-4">
-                            {[
-                                { k: 'IP address', v: profile.ip },
+                            {([
+                                { k: 'IP address · Location', v: profile.ip, sub: waiting ? undefined : profile.geo },
                                 { k: 'ISP', v: profile.isp },
                                 { k: 'Organisation', v: profile.org || '—' },
                                 { k: 'Connection', v: profile.type },
-                            ].map((c) => (
+                            ] as { k: string; v: string; sub?: string }[]).map((c) => (
                                 <div key={c.k} className="min-w-0">
                                     <div className="mb-1 font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-ds-faint">{c.k}</div>
                                     <div title={c.v} className={`truncate font-mono text-[13px] ${waiting ? 'text-ds-faint' : 'text-ds-ink'}`}>{c.v}</div>
+                                    {c.sub && (
+                                        <div title={c.sub} className="mt-0.5 truncate font-mono text-[11.5px] text-ds-dim">{c.sub}</div>
+                                    )}
                                 </div>
                             ))}
                         </div>

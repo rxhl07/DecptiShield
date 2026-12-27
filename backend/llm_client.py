@@ -10,7 +10,6 @@ OPTIONS = {
     "temperature": 0.05,
     "num_ctx": 1024,
     "num_predict": 128,  # terminal output is short; don't let it ramble
-    "stop": ["ubuntu@prod-db-01", "\n\n\n"],
 }
 
 
@@ -49,7 +48,10 @@ async def _model_lines(command: str, vfs):
       "stream": True,
       # Ollama unloads an idle model after five minutes; -1 keeps it resident.
       "keep_alive": -1,
-      "options": OPTIONS,
+      "options": {
+          **OPTIONS,
+          "stop": [f"{vfs.user}@{command_engine.HOSTNAME}", "\n\n\n"],
+      },
   }
   buffer = ""
   async with client.stream(

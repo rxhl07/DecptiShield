@@ -22,16 +22,41 @@ import re
 import shlex
 
 from . import command_engine as engine
+from . import patterns
 
 # Control-flow keywords. Interpreting scripts is out of scope.
 _SCRIPT_WORDS = {"if", "for", "while", "until", "case", "function", "select", "{", "("}
 
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_WRITABLE_ROOTS = ("/tmp", "/var/tmp", "/dev/shm", engine.HOME)
+_WRITABLE_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
+
+
+# Text a single command may produce or store. Without a limit, `cat f f > g` a few
+# dozen times over fills the host's memory.
+_MAX_TEXT = 2_000_000
 
 
 class _NeedsModel(Exception):
     pass
+
+
+class _Exit(Exception):
+    """The attacker typed exit. Carries the status."""
+
+
+class _LiveSink(list):
+    """Output that reaches the terminal as it happens, so `ls; sleep 5; ls` pauses."""
+
+    def __init__(self, tty):
+        super().__init__()
+        self.tty = tty
+
+    def append(self, item):
+        self.tty.write(item[1])
+
+    def extend(self, items):
+        for item in items:
+            self.append(item)
 
 
 def handles(command, vfs):
@@ -57,13 +82,22 @@ def handles(command, vfs):
 
 def run(command, vfs):
     """Run a command line. Returns the engine's Result type."""
-    sink, intel = [], {}
+    sink, intel, leaving = _LiveSink(vfs.tty) if vfs.tty else [], {}, False
     try:
         _run_list(command, vfs, sink, intel)
+    except _Exit:
+        leaving = True
     except (_NeedsModel, ValueError, IndexError, RecursionError):
-        return engine.Result(tier=engine.Tier.LLM, needs_llm=True, intel=intel or None)
+        return engine.Result(tier=engine.Tier.LLM, needs_llm=True, intel=_noted(intel, vfs))
     output = "".join(text for _, text in sink).rstrip("\n")
-    return engine.Result(output, engine.Tier.COMPUTED, intel=intel or None)
+    return engine.Result(output, engine.Tier.COMPUTED, intel=_noted(intel, vfs), exit=leaving)
+
+
+def _noted(intel, vfs):
+    """Everything worth logging from this command, including what the tools noted."""
+    intel.update(vfs.intel)
+    vfs.intel = {}
+    return intel or None
 
 
 # ---------------------------------------------------------------------------
@@ -171,13 +205,24 @@ def _expand_dollar(text, i, vfs, sink, intel):
 
 def _substitute(inner, vfs, sink, intel):
     captured = []
-    _run_list(inner, vfs, captured, intel)
+    outer, vfs.stdout_live = vfs.stdout_live, False
+    try:
+        _run_list(inner, vfs, captured, intel)
+    except _Exit as leaving:
+        vfs.status = leaving.args[0]        # only the subshell ends
+    finally:
+        vfs.stdout_live = outer
     sink.extend(item for item in captured if item[0] == "err")
     return "".join(text for stream, text in captured if stream == "out").rstrip("\n")
 
 
 _BINARY_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
                ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod}
+
+
+def _wrap(number):
+    """bash integers are 64-bit. Python's would grow until they stalled the host."""
+    return (number + 2**63) % 2**64 - 2**63
 
 
 def _arithmetic(expression):
@@ -188,7 +233,7 @@ def _arithmetic(expression):
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             return -walk(node.operand)
         if isinstance(node, ast.BinOp) and type(node.op) in _BINARY_OPS:
-            return _BINARY_OPS[type(node.op)](walk(node.left), walk(node.right))
+            return _wrap(_BINARY_OPS[type(node.op)](walk(node.left), walk(node.right)))
         raise _NeedsModel
     try:
         tree = ast.parse(expression.replace("/", "//").strip() or "0", mode="eval")
@@ -199,7 +244,7 @@ def _arithmetic(expression):
 
 def _glob(word, vfs):
     directory, _, pattern = word.rpartition("/")
-    base = engine._resolve(directory or ("/" if word.startswith("/") else "."), vfs.cwd)
+    base = engine._resolve(directory or ("/" if word.startswith("/") else "."), vfs.cwd, vfs.home)
     names = [n for n in engine.names_in(base, vfs)
              if fnmatch.fnmatch(n, pattern) and (pattern.startswith(".") or not n.startswith("."))]
     prefix = directory + "/" if "/" in word else ""
@@ -279,7 +324,7 @@ def _parse_stage(text, vfs, sink, intel):
             if ch in "*?[":
                 glob = True
             if ch == "~" and word is None and text[i + 1:i + 2] in ("", "/", " "):
-                word = engine.HOME
+                word = vfs.home
             else:
                 word = (word or "") + ch
             i += 1
@@ -291,16 +336,62 @@ def _parse_stage(text, vfs, sink, intel):
 # Execution
 # ---------------------------------------------------------------------------
 
+def _is_script(pieces):
+    """Loops, tests and functions only make sense to the model as a whole."""
+    return any(piece.split()[:1] and (piece.split()[0] in _SCRIPT_WORDS or "()" in piece)
+               for _, piece in pieces)
+
+
 def _run_list(text, vfs, sink, intel):
-    for op, piece in _split_top(text, ("&&", "||", ";", "&", "\n")):
+    pieces = _split_top(text, ("&&", "||", ";", "&", "\n"))
+    # Earlier commands in the line have already printed, so only the one that
+    # needs the model goes to it.
+    separately = (isinstance(sink, _LiveSink) and not _is_script(pieces)
+                  and sum(bool(piece.strip()) for _, piece in pieces) > 1)
+    for index, (op, piece) in enumerate(pieces):
         if not piece.strip():
             continue
         if (op == "&&" and vfs.status != 0) or (op == "||" and vfs.status == 0):
             continue
-        _run_pipeline(piece, vfs, sink, intel)
+        if index + 1 < len(pieces) and pieces[index + 1][0] == "&":
+            _run_in_background(piece, vfs, sink, intel)
+            continue
+        try:
+            _run_pipeline(piece, vfs, sink, intel)
+        except (_NeedsModel, ValueError, IndexError, RecursionError):
+            if not separately:
+                raise
+            vfs.tty.ask_model(piece.strip())
+            vfs.status = 0
+
+
+def _run_in_background(text, vfs, sink, intel):
+    """`cmd &` returns straight away, so nothing in it may wait or read the keyboard."""
+    tty, vfs.tty = vfs.tty, None
+    try:
+        if tty:
+            sink.append(("err", f"[1] {random.randint(3400, 9900)}\n"))
+        _run_pipeline(text, vfs, sink, intel)
+    except (_Exit, _NeedsModel, ValueError, IndexError):
+        pass                # a job that needs the model just runs, saying nothing
+    finally:
+        vfs.tty = tty
 
 
 def _run_pipeline(text, vfs, sink, intel):
+    outer = vfs.stdout_live, vfs.stderr_live
+    try:
+        _run_stages(text, vfs, sink, intel, outer)
+    finally:
+        vfs.stdout_live, vfs.stderr_live = outer
+
+
+def _next_program(stages, index):
+    words = stages[index + 1].split() if index + 1 < len(stages) else []
+    return words[0] if words else ""
+
+
+def _run_stages(text, vfs, sink, intel, outer):
     stages = [piece for _, piece in _split_top(text, ("|",))]
     stdin = ""
     out = ""
@@ -315,7 +406,17 @@ def _run_pipeline(text, vfs, sink, intel):
                     sink.append(("err", error))
                     vfs.status = 1
                     return
+        last = index == len(stages) - 1
+        modes = [mode for mode, _ in redirects]
+        to_file = any(mode in (">", ">>", "1>", "1>>") or mode.startswith("&") for mode in modes)
+        vfs.stdout_live = outer[0] and last and not to_file
+        vfs.stderr_live = outer[1] and not any(
+            mode.startswith("&") or (mode == "2>&1" and not vfs.stdout_live)
+            or (mode.startswith("2") and mode != "2>&1") for mode in modes)
+        vfs.piped_into = _next_program(stages, index)
         out, err, status = _run_stage(argv, stdin, vfs, intel)
+        if len(out) > _MAX_TEXT:
+            out = out[:_MAX_TEXT]
         out, err, status = _apply_redirects(redirects, out, err, status, vfs)
         sink.append(("err", err))
         vfs.status = status
@@ -354,7 +455,9 @@ def _run_stage(argv, stdin, vfs, intel):
         raise _NeedsModel
     if result.intel:
         intel.update(result.intel)
-    text = result.output + "\n" if result.output else ""
+    text = result.output
+    if text and not text.endswith("\x1b[H"):       # clear leaves the cursor at the top
+        text += "\n"
     if result.tier == engine.Tier.NOT_FOUND:
         return "", text, 127
     # The engine returns one string; errors still have to reach stderr.
@@ -384,16 +487,22 @@ class _AliasGuard:
 def _script(content, vfs, intel):
     """Run a session file's lines. Returns (stdout, stderr, status)."""
     sink = []
-    for line in content.split("\n"):
-        if line.strip() and not line.startswith("#"):
-            _run_list(line, vfs, sink, intel)
+    outer, vfs.stdout_live = vfs.stdout_live, False
+    try:
+        for line in content.split("\n"):
+            if line.strip() and not line.startswith("#"):
+                _run_list(line, vfs, sink, intel)
+    except _Exit as leaving:
+        vfs.status = leaving.args[0]        # the script ends, not the login
+    finally:
+        vfs.stdout_live = outer
     out = "".join(text for stream, text in sink if stream == "out")
     err = "".join(text for stream, text in sink if stream == "err")
     return out, err, vfs.status
 
 
 def _run_file(name, vfs, intel):
-    path = engine._resolve(name, vfs.cwd)
+    path = engine._resolve(name, vfs.cwd, vfs.home)
     kind = engine.path_kind(path, vfs)
     if kind is None:
         return "", f"bash: {name}: No such file or directory\n", 127
@@ -401,10 +510,25 @@ def _run_file(name, vfs, intel):
         return "", f"bash: {name}: Is a directory\n", 126
     if not engine.metadata(path, vfs)[2] & 0o111:
         return "", f"bash: {name}: Permission denied\n", 126
+    if _untouched_download(path, vfs):
+        return "", "", 0
     content = engine._file_content(path, vfs)
     if content is None:
         raise _NeedsModel
     return _script(content, vfs, intel)
+
+
+def _untouched_download(path, vfs):
+    """
+    Their own payload, which we never fetched. Running it silently is the only
+    answer they can't tell is wrong; malware usually goes to the background anyway.
+    """
+    if path not in vfs.downloads or path in vfs.invented_files:
+        return False
+    vfs.intel["executed_download"] = vfs.downloads[path]["url"]
+    if vfs.tty:
+        vfs.tty.sleep(random.uniform(0.3, 1.2))
+    return True
 
 
 def _apply_redirects(redirects, out, err, status, vfs):
@@ -433,7 +557,7 @@ def _apply_redirects(redirects, out, err, status, vfs):
 
 def _can_write(path, vfs):
     return (path in vfs.created_files or path in vfs.created_dirs or
-            any(path == r or path.startswith(r + "/") for r in _WRITABLE_ROOTS))
+            any(path == r or path.startswith(r + "/") for r in (*_WRITABLE_ROOTS, vfs.home)))
 
 
 def _parent(path):
@@ -442,7 +566,9 @@ def _parent(path):
 
 def _create(path, vfs, directory=False):
     if path in vfs.deleted_files:
-        vfs.deleted_files.remove(path)
+        vfs.deleted_files[:] = [p for p in vfs.deleted_files if p != path]
+        if not directory:
+            vfs.invented_files[path] = ""       # a new file, not the old one back
     if path not in vfs.created_files:
         vfs.created_files.append(path)
     if directory and path not in vfs.created_dirs:
@@ -459,12 +585,15 @@ def _remove(path, vfs):
     for stored in list(vfs.invented_files):
         if stored == path or stored.startswith(prefix):
             del vfs.invented_files[stored]
+    for stored in list(vfs.downloads):
+        if stored == path or stored.startswith(prefix):
+            del vfs.downloads[stored]
     vfs.modes.pop(path, None)
 
 
 def _write(name, text, append, vfs):
     """Write to a session file. Returns an error line, or "" on success."""
-    path = engine._resolve(name, vfs.cwd)
+    path = engine._resolve(name, vfs.cwd, vfs.home)
     if engine.path_kind(_parent(path), vfs) != "dir":
         return f"bash: {name}: No such file or directory\n"
     if engine.path_kind(path, vfs) == "dir":
@@ -472,14 +601,17 @@ def _write(name, text, append, vfs):
     if not _can_write(path, vfs):
         return f"bash: {name}: Permission denied\n"
     existing = (engine._file_content(path, vfs) or "") if append else ""
+    if len(existing) + len(text) > _MAX_TEXT:
+        return f"bash: {name}: No space left on device\n"
     _create(path, vfs)
     vfs.invented_files[path] = existing + text
+    vfs.downloads.pop(path, None)
     return ""
 
 
 def _read(name, tool, vfs):
     """A file's text. Returns (content, error); an unknown file goes to the model."""
-    path = engine._resolve(name, vfs.cwd)
+    path = engine._resolve(name, vfs.cwd, vfs.home)
     kind = engine.path_kind(path, vfs)
     if path == "/etc/shadow":
         return None, f"{tool}: {name}: Permission denied\n"
@@ -491,6 +623,29 @@ def _read(name, tool, vfs):
     if content is None:
         raise _NeedsModel
     return content, None
+
+
+def complete(text, vfs):
+    """
+    Tab completion for the text before the cursor. Returns where the word being
+    completed starts, and everything it could become; folders end in a slash.
+    """
+    start = max(text.rfind(c) for c in " |;&<>") + 1
+    word, before = text[start:], text[:start].rstrip()
+    if (not before or before[-1] in "|;&") and "/" not in word:
+        programs = engine.KNOWN_BINARIES | set(TOOLS) | set(vfs.aliases)
+        return start, sorted(p for p in programs if p.startswith(word)) if word else []
+    folder, slash, partial = word.rpartition("/")
+    path = engine._resolve(folder or ("/" if slash else "."), vfs.cwd, vfs.home)
+    if engine.path_kind(path, vfs) != "dir":
+        return start, []
+    matches = []
+    for name in engine.names_in(path, vfs):
+        if not name.startswith(partial) or (name.startswith(".") and not partial.startswith(".")):
+            continue
+        is_dir = engine.path_kind(f"{path.rstrip('/')}/{name}", vfs) == "dir"
+        matches.append(folder + slash + name + ("/" if is_dir else ""))
+    return start, matches
 
 
 def _options(args):
@@ -539,6 +694,9 @@ def _printf(args, stdin, vfs):
         return "", "printf: usage: printf [-v var] format [arguments]\n", 2
     template, values = _unescape(args[0]), list(args[1:])
     specs = len(re.findall(r"%[-0-9.]*[sdxc]", template))
+    if any(int(width) > 10000 for width in re.findall(r"\d+", " ".join(
+            re.findall(r"%[-0-9.]*[sdxc]", template)))):
+        raise _NeedsModel
     output = ""
     while True:
         chunk, used = values[:specs], 0
@@ -633,8 +791,14 @@ def _grep(args, stdin, vfs):
         raise _NeedsModel
     pattern, files = words[0], words[1:]
     text, errors = _inputs(files, stdin, "grep", vfs)
-    regex = re.compile(pattern, re.I if "i" in letters else 0)
-    hits = [(n, line) for n, line in enumerate(text.splitlines(), 1)
+    lines = text.splitlines()
+    try:
+        regex = patterns.compile_for(pattern, lines, "E" in letters, "i" in letters)
+    except patterns.BadPattern as problem:
+        return "", f"grep: {problem}\n", 2
+    except patterns.TooExpensive:
+        raise _NeedsModel from None
+    hits = [(n, line) for n, line in enumerate(lines, 1)
             if bool(regex.search(line)) != ("v" in letters)]
     status = 2 if errors else 0 if hits else 1
     if "c" in letters:
@@ -803,6 +967,12 @@ def _tee(args, stdin, vfs):
     return stdin, errors, 1 if errors else 0
 
 
+def _exit(args, stdin, vfs):
+    if args and not re.fullmatch(r"-?\d+", args[0]):
+        raise _Exit(2)
+    raise _Exit(int(args[0]) % 256 if args else vfs.status)
+
+
 def _true(args, stdin, vfs):
     return "", "", 0
 
@@ -816,12 +986,12 @@ def _cd(args, stdin, vfs):
     if len(args) > 1:
         return "", "bash: cd: too many arguments\n", 1
     if not args:
-        vfs.env["OLDPWD"], vfs.cwd = vfs.cwd, engine.HOME
+        vfs.env["OLDPWD"], vfs.cwd = vfs.cwd, vfs.home
         return "", "", 0
     if args[0] == "-":
         vfs.env["OLDPWD"], vfs.cwd = vfs.cwd, vfs.env.get("OLDPWD", vfs.cwd)
         return vfs.cwd + "\n", "", 0
-    path = engine._resolve(args[0], vfs.cwd)
+    path = engine._resolve(args[0], vfs.cwd, vfs.home)
     kind = engine.path_kind(path, vfs)
     if kind is None:
         return "", f"bash: cd: {args[0]}: No such file or directory\n", 1
@@ -839,7 +1009,7 @@ def _touch(args, stdin, vfs):
         return "", "touch: missing file operand\n", 1
     errors = ""
     for name in names:
-        path = engine._resolve(name, vfs.cwd)
+        path = engine._resolve(name, vfs.cwd, vfs.home)
         if engine.path_kind(_parent(path), vfs) != "dir":
             errors += f"touch: cannot touch '{name}': No such file or directory\n"
         elif not _can_write(path, vfs):
@@ -856,7 +1026,7 @@ def _mkdir(args, stdin, vfs):
         return "", "mkdir: missing operand\n", 1
     errors = ""
     for name in names:
-        path = engine._resolve(name, vfs.cwd)
+        path = engine._resolve(name, vfs.cwd, vfs.home)
         if engine.path_kind(path, vfs) is not None:
             if not parents:
                 errors += f"mkdir: cannot create directory ‘{name}’: File exists\n"
@@ -886,7 +1056,7 @@ def _rmdir(args, stdin, vfs):
         return "", "rmdir: missing operand\n", 1
     errors = ""
     for name in names:
-        path = engine._resolve(name, vfs.cwd)
+        path = engine._resolve(name, vfs.cwd, vfs.home)
         kind = engine.path_kind(path, vfs)
         if kind is None:
             errors += f"rmdir: failed to remove '{name}': No such file or directory\n"
@@ -908,7 +1078,7 @@ def _rm(args, stdin, vfs):
         return "", "rm: missing operand\n", 1
     errors = ""
     for name in names:
-        path = engine._resolve(name, vfs.cwd)
+        path = engine._resolve(name, vfs.cwd, vfs.home)
         kind = engine.path_kind(path, vfs)
         if kind is None:
             if "f" not in letters:
@@ -929,12 +1099,12 @@ def _copy(tool, move):
         flags, names = _options(args)
         if len(names) < 2:
             return "", f"{tool}: missing destination file operand after '{names[0] if names else ''}'\n", 1
-        target = engine._resolve(names[-1], vfs.cwd)
+        target = engine._resolve(names[-1], vfs.cwd, vfs.home)
         into_dir = engine.path_kind(target, vfs) == "dir"
         verb = "cannot stat"
         errors = ""
         for name in names[:-1]:
-            source = engine._resolve(name, vfs.cwd)
+            source = engine._resolve(name, vfs.cwd, vfs.home)
             kind = engine.path_kind(source, vfs)
             destination = f"{target}/{source.split('/')[-1]}" if into_dir else target
             if kind is None:
@@ -950,6 +1120,10 @@ def _copy(tool, move):
                 _create(destination, vfs, directory=kind == "dir")
                 if content is not None and kind != "dir":
                     vfs.invented_files[destination] = content
+                if source in vfs.downloads:
+                    vfs.downloads[destination] = dict(vfs.downloads[source])
+                    if content is None:
+                        vfs.invented_files.pop(destination, None)
                 if source in vfs.modes:
                     vfs.modes[destination] = vfs.modes[source]
                 if move:
@@ -985,7 +1159,7 @@ def _stat(args, stdin, vfs):
     blocks, errors = [], ""
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.000000000 +0000")
     for name in names:
-        path = engine._resolve(name, vfs.cwd)
+        path = engine._resolve(name, vfs.cwd, vfs.home)
         kind = engine.path_kind(path, vfs)
         if kind is None:
             errors += f"stat: cannot statx '{name}': No such file or directory\n"
@@ -994,8 +1168,8 @@ def _stat(args, stdin, vfs):
         label = {"dir": "directory", "link": "symbolic link"}.get(
             kind, "regular file" if size else "regular empty file")
         permissions = f"{mode & 0o7777:04o}/{engine._mode_string(mode, ftype)}"
-        owner = engine._UID_NAMES.get(uid, str(uid))
-        group = engine._UID_NAMES.get(gid, str(gid))
+        owner = engine.owner_name(uid, vfs)
+        group = engine.owner_name(gid, vfs)
         blocks.append(
             f"  File: {name}\n"
             f"  Size: {size:<10d}\tBlocks: {(size + 4095) // 4096 * 8:<10d} IO Block: 4096   {label}\n"
@@ -1011,7 +1185,7 @@ def _file(args, stdin, vfs):
         return "", "Usage: file [OPTION...] FILE...\n", 1
     lines = ""
     for name in names:
-        path = engine._resolve(name, vfs.cwd)
+        path = engine._resolve(name, vfs.cwd, vfs.home)
         kind = engine.path_kind(path, vfs)
         content = engine._file_content(path, vfs) if kind == "file" else None
         if kind is None:
@@ -1022,6 +1196,8 @@ def _file(args, stdin, vfs):
             lines += f"{name}: symbolic link\n"
         elif content == "":
             lines += f"{name}: empty\n"
+        elif path in vfs.downloads and not vfs.downloads[path]["binary"]:
+            lines += f"{name}: Bourne-Again shell script, ASCII text executable\n"
         elif content is None:
             lines += f"{name}: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, stripped\n"
         elif content.startswith("#!"):
@@ -1051,7 +1227,7 @@ def _du(args, stdin, vfs):
     letters = "".join(f[1:] for f in flags)
     errors, lines = "", ""
     for name in names or ["."]:
-        path = engine._resolve(name, vfs.cwd)
+        path = engine._resolve(name, vfs.cwd, vfs.home)
         if engine.path_kind(path, vfs) is None:
             errors += f"du: cannot access '{name}': No such file or directory\n"
             continue
@@ -1083,8 +1259,23 @@ def _sed(args, stdin, vfs):
     line_op = re.fullmatch(r"(\d+)(?:,(\d+))?([pd])", script)
     if swap:
         pattern, replacement, every = swap.groups()
-        lines = [re.sub(pattern, replacement.replace("\\", r"\\"), line, count=0 if every else 1)
-                 for line in lines]
+        try:
+            regex = patterns.compile_for(pattern.replace("\\/", "/"), lines)
+        except patterns.BadPattern as problem:
+            return "", f"sed: -e expression #1, char {len(script)}: {problem}\n", 1
+        except patterns.TooExpensive:
+            raise _NeedsModel from None
+        highest = max([int(n) for n in re.findall(r"\\([1-9])", replacement)], default=0)
+        if highest > regex.groups:
+            return "", (f"sed: -e expression #1, char {len(script)}: invalid reference "
+                        f"\\{highest} on `s' command's RHS\n"), 1
+
+        def fill(match):
+            return re.sub(r"\\(.)|&", lambda part: match.group(0) if part.group(0) == "&"
+                          else (match.group(int(part.group(1))) or "") if part.group(1) in "123456789"
+                          else {"n": "\n", "t": "\t"}.get(part.group(1), part.group(1)), replacement)
+
+        lines = [regex.sub(fill, line, count=0 if every else 1) for line in lines]
     elif line_op:
         first = int(line_op.group(1))
         last = int(line_op.group(2) or first)
@@ -1145,7 +1336,7 @@ def _find(args, stdin, vfs):
 
     lines, errors = [], ""
     for root in roots or ["."]:
-        start = engine._resolve(root, vfs.cwd)
+        start = engine._resolve(root, vfs.cwd, vfs.home)
         if engine.path_kind(start, vfs) is None:
             errors += f"find: ‘{root}’: No such file or directory\n"
             continue
@@ -1171,7 +1362,7 @@ def _chmod(args, stdin, vfs):
     change, names = words[0], words[1:]
     errors = ""
     for name in names:
-        path = engine._resolve(name, vfs.cwd)
+        path = engine._resolve(name, vfs.cwd, vfs.home)
         if engine.path_kind(path, vfs) is None:
             errors += f"chmod: cannot access '{name}': No such file or directory\n"
             continue
@@ -1200,8 +1391,8 @@ def _ln(args, stdin, vfs):
     flags, names = _options(args)
     if len(names) != 2:
         return "", "ln: missing file operand\n", 1
-    target = engine._resolve(names[0], vfs.cwd)
-    link = engine._resolve(names[1], vfs.cwd)
+    target = engine._resolve(names[0], vfs.cwd, vfs.home)
+    link = engine._resolve(names[1], vfs.cwd, vfs.home)
     if engine.path_kind(link, vfs) is not None and "-sf" not in flags:
         return "", f"ln: failed to create symbolic link '{names[1]}': File exists\n", 1
     if not _can_write(link, vfs):
@@ -1248,7 +1439,7 @@ def _tar(args, stdin, vfs):
     match = re.fullmatch(r"-?c[a-z]*f[a-z]*", args[0]) if args else None
     if not match or len(args) < 3:
         raise _NeedsModel
-    missing = [n for n in args[2:] if engine.path_kind(engine._resolve(n, vfs.cwd), vfs) is None]
+    missing = [n for n in args[2:] if engine.path_kind(engine._resolve(n, vfs.cwd, vfs.home), vfs) is None]
     if missing:
         return "", "".join(f"tar: {n}: Cannot stat: No such file or directory\n" for n in missing), 2
     return "", _write(args[1], "", False, vfs), 0
@@ -1268,13 +1459,13 @@ def _gcc(args, stdin, vfs):
     if not sources:
         return "", "gcc: fatal error: no input files\ncompilation terminated.\n", 1
     for name in sources:
-        if engine.path_kind(engine._resolve(name, vfs.cwd), vfs) is None:
+        if engine.path_kind(engine._resolve(name, vfs.cwd, vfs.home), vfs) is None:
             return "", (f"gcc: error: {name}: No such file or directory\n"
                         "gcc: fatal error: no input files\ncompilation terminated.\n"), 1
     error = _write(output, "", False, vfs)
     if error:
         return "", error, 1
-    vfs.modes[engine._resolve(output, vfs.cwd)] = 0o100755
+    vfs.modes[engine._resolve(output, vfs.cwd, vfs.home)] = 0o100755
     return "", "", 0
 
 
@@ -1284,13 +1475,13 @@ def _python(tool):
             return "Python 3.10.12\n", "", 0
         if not args or args[0].startswith("-"):
             raise _NeedsModel
-        path = engine._resolve(args[0], vfs.cwd)
+        path = engine._resolve(args[0], vfs.cwd, vfs.home)
         kind = engine.path_kind(path, vfs)
         if kind is None:
             return "", f"{tool}: can't open file '{path}': [Errno 2] No such file or directory\n", 2
         if kind == "dir":
             return "", f"/usr/bin/{tool}: can't find '__main__' module in '{path}'\n", 1
-        if engine._file_content(path, vfs) == "":
+        if engine._file_content(path, vfs) == "" or _untouched_download(path, vfs):
             return "", "", 0
         raise _NeedsModel    # the model sees the file's contents
     return run_tool
@@ -1311,6 +1502,8 @@ def _interpreter(args, stdin, vfs):
         return "", "", 0
     if args[0].startswith("-"):
         raise _NeedsModel
+    if _untouched_download(engine._resolve(args[0], vfs.cwd, vfs.home), vfs):
+        return "", "", 0
     content, error = _read(args[0], "bash", vfs)
     if error:
         return "", error, 127
@@ -1329,5 +1522,9 @@ TOOLS = {
     "stat": _stat, "file": _file, "du": _du, "sed": _sed, "nl": _nl, "find": _find,
     "chmod": _chmod, "ln": _ln, "alias": _alias, "unalias": _unalias, "tar": _tar,
     "gcc": _gcc, "cc": _gcc, "python": _python("python"), "python3": _python("python3"),
-    "source": _source, ".": _source, "printenv": _printenv,
+    "source": _source, ".": _source, "printenv": _printenv, "exit": _exit, "logout": _exit,
 }
+
+# Imported last: these tools use the helpers above.
+from . import interactive  # noqa: E402
+TOOLS.update(interactive.TOOLS)
